@@ -94,8 +94,8 @@ def search_hotelbeds(checkin, checkout, adults, codes):
             return []
         return data.get("hotels", {}).get("hotels", [])
     except requests.exceptions.SSLError:
-        except requests.exceptions.SSLError as e:
-    st.error(f"Hotelbeds TLS diagnostic: {repr(e)}")
+        st.error("mTLS certificate error. Check that the certificate and private key match and the certificate is associated with this API key.")
+    except requests.RequestException as e:
         st.error(f"Hotelbeds connection error: {e}")
     except Exception as e:
         st.error(f"Hotelbeds setup/response error: {e}")
@@ -178,4 +178,3 @@ if st.session_state.get("hotel_done"):
         st.info("No hotel rates returned for these codes and dates. Try other Hotelbeds codes/dates.")
 st.divider()
 st.caption("Hotelbeds evaluation/test results are not live customer prices. This app does not make bookings. City-wide hotel discovery/content mapping, check-rate, booking, currency conversion and social publishing are not enabled.")
-except requests.exceptions.SSLError as e:
