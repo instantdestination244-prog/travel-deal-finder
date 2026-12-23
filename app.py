@@ -94,7 +94,8 @@ def search_hotelbeds(checkin, checkout, adults, codes):
             return []
         return data.get("hotels", {}).get("hotels", [])
     except requests.exceptions.SSLError:
-        st.error("mTLS certificate error. Check that the certificate and private key match and the certificate is associated with this API key.")
+    except requests.exceptions.SSLError as e:
+    st.error(f"Hotelbeds TLS diagnostic: {repr(e)}")
     except requests.RequestException as e:
         st.error(f"Hotelbeds connection error: {e}")
     except Exception as e:
