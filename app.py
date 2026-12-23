@@ -1,215 +1,180 @@
 import streamlit as st
-import requests
+import requests, hashlib, time, tempfile, os
 from datetime import date, timedelta
 
 st.set_page_config(page_title="Travel Deal Finder", page_icon="✈️", layout="wide")
-
 DUFFEL_URL = "https://api.duffel.com/air/offer_requests"
+HOTELBEDS_URL = "https://api-mtls.test.hotelbeds.com/hotel-api/1.0/hotels"
 
-def get_duffel_token():
+def secret(name):
     try:
-        return st.secrets["DUFFEL_ACCESS_TOKEN"]
+        return str(st.secrets[name]).strip()
     except Exception:
         return None
 
-def search_duffel(origin, destination, departure, return_date, adults, children, child_age, cabin):
-    token = get_duffel_token()
+def search_duffel(origin, destination, dep, ret, adults, children, child_age, cabin):
+    token = secret("DUFFEL_ACCESS_TOKEN")
     if not token:
-        st.error("Duffel token not found. Add DUFFEL_ACCESS_TOKEN in Streamlit → App settings → Secrets.")
+        st.error("Add DUFFEL_ACCESS_TOKEN in Streamlit Secrets.")
         return []
-
     passengers = [{"type": "adult"} for _ in range(adults)]
     passengers += [{"age": int(child_age)} for _ in range(children)]
-
-    payload = {
-        "data": {
-            "slices": [
-                {
-                    "origin": origin.strip().upper(),
-                    "destination": destination.strip().upper(),
-                    "departure_date": departure.isoformat()
-                },
-                {
-                    "origin": destination.strip().upper(),
-                    "destination": origin.strip().upper(),
-                    "departure_date": return_date.isoformat()
-                }
-            ],
-            "passengers": passengers,
-            "cabin_class": cabin,
-            "max_connections": 2
-        }
-    }
-
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Duffel-Version": "v2",
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-    }
-
+    payload = {"data": {
+        "slices": [
+            {"origin": origin.strip().upper(), "destination": destination.strip().upper(), "departure_date": dep.isoformat()},
+            {"origin": destination.strip().upper(), "destination": origin.strip().upper(), "departure_date": ret.isoformat()}
+        ],
+        "passengers": passengers, "cabin_class": cabin, "max_connections": 2
+    }}
+    headers = {"Authorization": f"Bearer {token}", "Duffel-Version": "v2",
+               "Accept": "application/json", "Content-Type": "application/json"}
     try:
-        response = requests.post(
-            DUFFEL_URL,
-            params={"return_offers": "true"},
-            json=payload,
-            headers=headers,
-            timeout=60
-        )
-        if response.status_code >= 400:
-            try:
-                detail = response.json()
-            except Exception:
-                detail = response.text
-            st.error(f"Duffel API error ({response.status_code}): {detail}")
+        r = requests.post(DUFFEL_URL, params={"return_offers": "true"}, json=payload, headers=headers, timeout=60)
+        if r.status_code >= 400:
+            st.error(f"Duffel API error ({r.status_code})")
+            st.json(r.json())
             return []
+        data = r.json().get("data", {})
+        st.info("Duffel sandbox offers are not live market fares." if not data.get("live_mode") else "Duffel response is live_mode=true; verify account mode.")
+        return data.get("offers", [])
+    except requests.RequestException as e:
+        st.error(f"Duffel connection error: {e}")
+        return []
 
-        result = response.json().get("data", {})
-        if result.get("live_mode") is True:
-            st.warning("This response is marked live_mode=true. Verify your account mode before using any result.")
-        else:
-            st.info("Duffel test mode: these are sandbox offers, not real bookable market fares.")
-        return result.get("offers", [])
+def flight_rows(offers):
+    rows = []
+    for o in offers:
+        carriers, legs = [], []
+        for sl in o.get("slices", []):
+            for seg in sl.get("segments", []):
+                c = seg.get("operating_carrier", {}).get("name") or seg.get("marketing_carrier", {}).get("name")
+                if c and c not in carriers: carriers.append(c)
+                legs.append(f'{seg.get("origin", {}).get("iata_code","")}–{seg.get("destination", {}).get("iata_code","")} | {seg.get("departing_at","")} → {seg.get("arriving_at","")}')
+        rows.append({"Airline": ", ".join(carriers), "Route/schedule": "\n".join(legs),
+                     "Fare": f'{o.get("total_currency","")} {float(o.get("total_amount",0) or 0):,.2f}',
+                     "Offer ID": o.get("id",""), "Expires": o.get("expires_at","")})
+    return rows
 
-    except requests.exceptions.Timeout:
-        st.error("Duffel took too long to respond. Please try again.")
-    except requests.exceptions.RequestException as exc:
-        st.error(f"Could not connect to Duffel: {exc}")
-    except Exception as exc:
-        st.error(f"Unexpected response problem: {exc}")
+def search_hotelbeds(checkin, checkout, adults, codes):
+    names = ["HOTELBEDS_API_KEY", "HOTELBEDS_API_SECRET", "HOTELBEDS_CERT", "HOTELBEDS_PRIVATE_KEY"]
+    vals = {n: secret(n) for n in names}
+    missing = [n for n,v in vals.items() if not v]
+    if missing:
+        st.error("Missing Hotelbeds Secrets: " + ", ".join(missing))
+        return []
+    try:
+        hotel_ids = [int(x.strip()) for x in codes.split(",") if x.strip()]
+    except ValueError:
+        st.error("Hotel codes must be numeric, separated by commas.")
+        return []
+    if not hotel_ids:
+        st.error("Enter at least one Hotelbeds hotel code.")
+        return []
+    cert_path = key_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".pem", delete=False, encoding="utf-8") as f:
+            f.write(vals["HOTELBEDS_CERT"] + "\n"); cert_path = f.name
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".key", delete=False, encoding="utf-8") as f:
+            f.write(vals["HOTELBEDS_PRIVATE_KEY"] + "\n"); key_path = f.name
+        os.chmod(cert_path, 0o600); os.chmod(key_path, 0o600)
+        sig_input = f'{vals["HOTELBEDS_API_KEY"]}{vals["HOTELBEDS_API_SECRET"]}{int(time.time())}'
+        signature = hashlib.sha256(sig_input.encode()).hexdigest()
+        headers = {"Api-key": vals["HOTELBEDS_API_KEY"], "X-Signature": signature,
+                   "Accept": "application/json", "Accept-Encoding": "gzip", "Content-Type": "application/json"}
+        body = {"stay": {"checkIn": checkin.isoformat(), "checkOut": checkout.isoformat()},
+                "occupancies": [{"rooms": 1, "adults": int(adults), "children": 0}],
+                "hotels": {"hotel": hotel_ids}}
+        r = requests.post(HOTELBEDS_URL, headers=headers, json=body,
+                          cert=(cert_path, key_path), timeout=60)
+        try: data = r.json()
+        except ValueError: data = {"response": r.text[:2500]}
+        if r.status_code >= 400:
+            st.error(f"Hotelbeds API error ({r.status_code})")
+            st.json(data)
+            return []
+        return data.get("hotels", {}).get("hotels", [])
+    except requests.exceptions.SSLError:
+        st.error("mTLS certificate error. Check that the certificate and private key match and the certificate is associated with this API key.")
+    except requests.RequestException as e:
+        st.error(f"Hotelbeds connection error: {e}")
+    except Exception as e:
+        st.error(f"Hotelbeds setup/response error: {e}")
+    finally:
+        for f in (cert_path, key_path):
+            if f and os.path.exists(f):
+                try: os.remove(f)
+                except OSError: pass
     return []
 
-def offer_to_row(offer):
-    carriers = []
-    route_parts = []
-    for slice_item in offer.get("slices", []):
-        for segment in slice_item.get("segments", []):
-            carrier = segment.get("operating_carrier", {}).get("name") or segment.get("marketing_carrier", {}).get("name")
-            if carrier and carrier not in carriers:
-                carriers.append(carrier)
-            origin = segment.get("origin", {}).get("iata_code", "")
-            destination = segment.get("destination", {}).get("iata_code", "")
-            dep = segment.get("departing_at", "")
-            arr = segment.get("arriving_at", "")
-            route_parts.append(f"{origin}–{destination} | {dep} → {arr}")
-    amount = float(offer.get("total_amount", 0) or 0)
-    currency = offer.get("total_currency", "")
-    return {
-        "Airline / operating carrier": ", ".join(carriers) or "Carrier details not supplied",
-        "Route and schedule": "\n".join(route_parts),
-        "Total fare": f"{currency} {amount:,.2f}",
-        "Currency": currency,
-        "Amount (API currency)": amount,
-        "Offer ID": offer.get("id", ""),
-        "Expires at": offer.get("expires_at", "Not supplied"),
-        "Live mode": offer.get("live_mode", False),
-        "_offer": offer
-    }
+def hotel_rows(hotels):
+    out = []
+    for h in hotels:
+        for room in h.get("rooms", []):
+            for rate in room.get("rates", []):
+                out.append({"Hotel": h.get("name",""), "Category": h.get("categoryName",h.get("categoryCode","")),
+                            "Destination": h.get("destinationName",h.get("destinationCode","")),
+                            "Room": room.get("name",room.get("code","")),
+                            "Board": rate.get("boardName",rate.get("boardCode","")),
+                            "Price": rate.get("sellingRate",rate.get("net","")),
+                            "Currency": h.get("currency",""), "Rate type": rate.get("rateType",""),
+                            "Cancellation starts": (rate.get("cancellationPolicies") or [{}])[0].get("from","See policy"),
+                            "Rate key": rate.get("rateKey","")})
+    return out
 
 st.title("✈️ AI Travel Deal Finder & Marketing Agent")
-st.caption("Flight search connected to Duffel • Delhi-origin workflow")
-
+st.caption("Duffel flights + Hotelbeds hotel availability (test environment)")
 with st.sidebar:
     st.header("Search requirements")
-    origin = st.text_input("Origin airport (IATA code)", "DEL")
-    destination = st.text_input("Destination airport (IATA code)", "BKK")
-    departure = st.date_input("Departure date", date.today() + timedelta(days=45))
-    return_date = st.date_input("Return date", date.today() + timedelta(days=52))
-    adults = st.number_input("Adults", min_value=1, max_value=9, value=2)
-    children = st.number_input("Children", min_value=0, max_value=8, value=0)
-    child_age = st.number_input("Age to use for each child (2–17)", min_value=2, max_value=17, value=8)
-    cabin = st.selectbox("Cabin class", ["economy", "premium_economy", "business", "first"])
-    stars = st.multiselect("Hotel star rating", [3, 4, 5], default=[3, 4])
-    popularity = st.selectbox("Hotel popularity preference", ["Best rated", "Most reviewed", "Best value"])
-    markup = st.number_input("Markup per person (₹)", min_value=0, max_value=100000, value=3000, step=500)
-    margin_pct = st.number_input("Additional markup (%)", min_value=0.0, max_value=100.0, value=5.0, step=0.5)
-
-nights = (return_date - departure).days
-total_travellers = adults + children
+    origin = st.text_input("Origin airport (IATA)", "DEL")
+    destination = st.text_input("Destination airport (IATA)", "BKK")
+    departure = st.date_input("Departure / hotel check-in", date.today()+timedelta(days=45))
+    return_date = st.date_input("Return / hotel check-out", date.today()+timedelta(days=52))
+    adults = st.number_input("Adults", 1, 9, 2)
+    children = st.number_input("Children (flight search)", 0, 8, 0)
+    child_age = st.number_input("Age to use for each child (2–17)", 2, 17, 8)
+    cabin = st.selectbox("Cabin class", ["economy","premium_economy","business","first"])
+    st.divider()
+    st.subheader("Hotelbeds")
+    hotel_codes = st.text_input("Hotelbeds numeric hotel codes", "3424, 168")
+    st.caption("These codes come from Hotelbeds' documentation example. This searches only the listed hotel codes, not every hotel in a city.")
 
 if return_date <= departure:
-    st.error("Return date must be after departure date.")
+    st.error("Check-out/return date must be after check-in/departure.")
     st.stop()
-if not origin.strip() or not destination.strip():
-    st.error("Enter origin and destination airport IATA codes, such as DEL and BKK.")
-    st.stop()
-if not stars:
-    st.error("Select at least one hotel star category.")
-    st.stop()
+a,b,c,d = st.columns(4)
+a.metric("Route", f"{origin.upper()} → {destination.upper()}")
+b.metric("Nights", (return_date-departure).days)
+c.metric("Travellers", adults+children)
+d.metric("Cabin", cabin.replace("_"," ").title())
 
-st.subheader("Search summary")
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Route", f"{origin.upper()} → {destination.upper()}")
-c2.metric("Duration", f"{nights} nights")
-c3.metric("Travellers", str(total_travellers))
-c4.metric("Cabin", cabin.replace("_", " ").title())
+left,right = st.columns(2)
+with left:
+    if st.button("🔎 Search flights (Duffel)", type="primary", use_container_width=True):
+        with st.spinner("Searching Duffel..."):
+            st.session_state.flight_results = search_duffel(origin,destination,departure,return_date,int(adults),int(children),int(child_age),cabin)
+            st.session_state.flight_done = True
+with right:
+    if st.button("🏨 Search hotels (Hotelbeds)", use_container_width=True):
+        with st.spinner("Searching Hotelbeds test availability..."):
+            st.session_state.hotel_results = search_hotelbeds(departure,return_date,int(adults),hotel_codes)
+            st.session_state.hotel_done = True
 
-if st.button("🔎 Search live Duffel connection", type="primary", use_container_width=True):
-    with st.spinner("Requesting flight offers from Duffel..."):
-        st.session_state["duffel_offers"] = search_duffel(
-            origin, destination, departure, return_date,
-            int(adults), int(children), int(child_age), cabin
-        )
-        st.session_state["searched"] = True
-
-if st.session_state.get("searched"):
-    offers = st.session_state.get("duffel_offers", [])
-    st.divider()
+if st.session_state.get("flight_done"):
     st.subheader("✈️ Duffel flight offers")
+    fr = flight_rows(st.session_state.get("flight_results",[]))
+    if fr: st.dataframe(fr,use_container_width=True,hide_index=True)
+    else: st.info("No Duffel offers returned for this search.")
 
-    if offers:
-        rows = [offer_to_row(offer) for offer in offers]
-        rows.sort(key=lambda row: row["Amount (API currency)"])
-        display_rows = [
-            {k: row[k] for k in ["Airline / operating carrier", "Route and schedule", "Total fare", "Offer ID", "Expires at"]}
-            for row in rows
-        ]
-        st.dataframe(display_rows, use_container_width=True, hide_index=True)
-        st.caption("Always display the full operating-carrier name and verify baggage, fare conditions and expiry before quoting.")
-        chosen_index = st.selectbox(
-            "Select an offer for the package estimate",
-            range(len(rows)),
-            format_func=lambda i: f'{rows[i]["Airline / operating carrier"]} — {rows[i]["Total fare"]}'
-        )
-        chosen_row = rows[chosen_index]
-        st.session_state["selected_flight"] = chosen_row
-        st.info(f"Selected Duffel offer: {chosen_row['Offer ID']} • {chosen_row['Total fare']}")
+if st.session_state.get("hotel_done"):
+    st.subheader("🏨 Hotelbeds availability results")
+    hr = hotel_rows(st.session_state.get("hotel_results",[]))
+    if hr:
+        st.dataframe([{k:v for k,v in x.items() if k!="Rate key"} for x in hr],use_container_width=True,hide_index=True)
+        with st.expander("Show rate keys (technical)"):
+            for x in hr:
+                st.write(f'{x["Hotel"]} — {x["Rate type"]}')
+                st.code(x["Rate key"])
     else:
-        st.warning("Duffel returned no offers for this search. Try different dates, route or cabin class.")
-        st.session_state.pop("selected_flight", None)
-
-    st.subheader("🏨 Hotel shortlist")
-    st.info("Hotel results are not connected yet. Do not treat the sample hotel figures as current availability or prices.")
-    hotels = [
-        {"name": "Budget Stay (illustrative only)", "stars": 3, "rating": 8.1, "reviews": 1250, "night": 3200},
-        {"name": "Popular Central Hotel (illustrative only)", "stars": 4, "rating": 8.7, "reviews": 2840, "night": 5100},
-        {"name": "Premium Resort (illustrative only)", "stars": 5, "rating": 9.1, "reviews": 980, "night": 8900},
-    ]
-    hotels = [h for h in hotels if h["stars"] in stars]
-    st.dataframe(hotels, use_container_width=True, hide_index=True)
-
-    if offers and st.session_state.get("selected_flight"):
-        st.subheader("📦 Indicative package estimate")
-        st.warning("Hotel values below are placeholders. Flight fare is from the Duffel response and may be in a currency other than INR; no currency conversion is performed.")
-        chosen = st.session_state["selected_flight"]
-        flight_total = chosen["Amount (API currency)"]
-        currency = chosen["Currency"]
-        flight_per_person = flight_total / max(total_travellers, 1)
-        packages = []
-        for hotel in hotels:
-            hotel_total = hotel["night"] * max(nights, 1)
-            hotel_per_person = hotel_total / max(adults, 1)
-            base_pp = flight_per_person + hotel_per_person
-            sell_pp = base_pp * (1 + margin_pct / 100) + markup
-            packages.append({
-                "Hotel": hotel["name"],
-                "Hotel rating": f'{hotel["rating"]}/10 ({hotel["reviews"]:,} reviews)',
-                f"Flight/person ({currency})": round(flight_per_person, 2),
-                "Placeholder hotel/person (₹)": round(hotel_per_person),
-                "Indicative sell/person (mixed currencies)": round(sell_pp, 2),
-            })
-        st.dataframe(packages, use_container_width=True, hide_index=True)
-        st.caption("Do not publish the mixed-currency package estimate. Connect a hotel supplier and a verified currency conversion source before producing a customer price.")
-
+        st.info("No hotel rates returned for these codes and dates. Try other Hotelbeds codes/dates.")
 st.divider()
-st.caption("Duffel flight search is connected through Streamlit Secrets. Hotel supplier, currency conversion, poster generation and social publishing are not connected yet.")
+st.caption("Hotelbeds evaluation/test results are not live customer prices. This app does not make bookings. City-wide hotel discovery/content mapping, check-rate, booking, currency conversion and social publishing are not enabled.")
