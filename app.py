@@ -95,7 +95,7 @@ def search_hotelbeds(checkin, checkout, adults, codes):
         return data.get("hotels", {}).get("hotels", [])
     except requests.exceptions.SSLError:
     except requests.exceptions.SSLError as e:
-    st.error(f"Hotelbeds TLS diagnostic: {repr(e)}")
+        st.error(f"Hotelbeds TLS diagnostic: {repr(e)}")
     except requests.RequestException as e:
         st.error(f"Hotelbeds connection error: {e}")
     except Exception as e:
